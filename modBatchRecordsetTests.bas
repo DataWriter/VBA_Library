@@ -37,6 +37,8 @@ Public Sub RunBatchRecordsetTests()
     TestApplyToAll
     TestApplyToFiltered
     TestCancel
+    TestOffTheRows
+    TestAttachFieldNames
 
     Debug.Print String$(72, "-")
     Debug.Print "Passed: " & m_Pass & "    Failed: " & m_Fail
@@ -171,6 +173,53 @@ Private Sub TestCancel()
           CountWhere(lines, "Line_Status = 'Open'") = 5
 
 End Sub
+
+' Code using the Recordset property can leave the cursor before the first row or after
+' the last one.
+Private Sub TestOffTheRows()
+
+    Dim lines As clsBatchRecordset
+
+    Set lines = NewLines()
+
+    lines.Recordset.MoveLast
+    lines.Recordset.MoveNext
+    Check "position is 0 after the last row", lines.Position = 0
+    Check "MoveNext after the last row returns False", Not lines.MoveNext
+    Check "MovePrevious returns to row 5", lines.MovePrevious And lines.Position = 5
+
+    lines.Recordset.MoveFirst
+    lines.Recordset.MovePrevious
+    Check "position is 0 before the first row", lines.Position = 0
+    Check "MovePrevious before the first row returns False", Not lines.MovePrevious
+    Check "MoveNext returns to row 1", lines.MoveNext And lines.Position = 1
+
+End Sub
+
+Private Sub TestAttachFieldNames()
+
+    Dim lines As clsBatchRecordset
+
+    Set lines = NewLines()
+
+    Check "Attach rejects a bad KeyField", AttachFails(lines, "Nope", "")
+    Check "Attach rejects an empty KeyField", AttachFails(lines, "", "")
+    Check "Attach rejects a bad LabelField", AttachFails(lines, "Line_ID", "Nope")
+    Check "a rejected Attach keeps the old rows", lines.Count = 5
+    Check "Attach accepts a good LabelField", _
+          Not AttachFails(lines, "Line_ID", "Line_Status")
+
+End Sub
+
+Private Function AttachFails(ByVal lines As clsBatchRecordset, ByVal KeyField As String, _
+                             ByVal LabelField As String) As Boolean
+
+    On Error Resume Next
+    lines.Attach BuildLines(), KeyField, LabelField
+    AttachFails = (Err.Number <> 0)
+    On Error GoTo 0
+
+End Function
 
 Private Function CountWhere(ByVal lines As clsBatchRecordset, ByVal Criteria As String) As Long
 

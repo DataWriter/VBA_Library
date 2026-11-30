@@ -83,6 +83,9 @@ Option Explicit
 ' History : 11/25/26 Created.
 '           11/27/26 Release renamed Dispose (Release is reserved). Attach now rejects
 '           a recordset it cannot work with.
+'           11/30/26 KeyField and LabelField are checked when the rows are loaded.
+'           UpdateFromForm discards a half-applied edit on error. Position is 0, not a
+'           negative code, off the rows. Dispose resets FailedCount.
 '---------------------------------------------------------------------------------------
 
 Private Const ERR_NOT_OPEN As Long = vbObjectError + 517
@@ -110,7 +113,8 @@ End Sub
 
 ' Reads the rows into a disconnected recordset and closes the connection. Any earlier
 ' contents, including pending edits, are discarded. Raises an error if the query or
-' connection fails; the class is then empty.
+' connection fails, or KeyField or LabelField is not in the results; the class is then
+' empty.
 Public Sub Retrieve(ByVal ConnectionString As String, ByVal SourceSql As String, _
                     ByVal KeyField As String, Optional ByVal LabelField As String = "")
 
@@ -133,6 +137,8 @@ Public Sub Retrieve(ByVal ConnectionString As String, ByVal SourceSql As String,
     Set rst.ActiveConnection = Nothing
 
     cn.Close
+
+    RequireNamedFields rst, KeyField, LabelField, "Retrieve"
 
     Set m_Rst = rst
     m_ConnString = ConnectionString
@@ -172,9 +178,10 @@ Public Sub Reload()
 End Sub
 
 ' Uses a recordset that is already built. It must be client-side with a batch lock
-' (CursorLocation = adUseClient, LockType = adLockBatchOptimistic) and open. Anything
-' else raises an error and leaves the class as it was. (A forward-only server cursor
-' reports RecordCount = -1, so its rows would otherwise look like an empty set.)
+' (CursorLocation = adUseClient, LockType = adLockBatchOptimistic) and open, and hold
+' KeyField (and LabelField, if given). Anything else raises an error and leaves the
+' class as it was. (A forward-only server cursor reports RecordCount = -1, so its rows
+' would otherwise look like an empty set.)
 Public Sub Attach(ByVal Rst As ADODB.Recordset, ByVal KeyField As String, _
                   Optional ByVal LabelField As String = "")
 
@@ -196,6 +203,8 @@ Public Sub Attach(ByVal Rst As ADODB.Recordset, ByVal KeyField As String, _
                   "The recordset " & strProblem & "."
     End If
 
+    RequireNamedFields Rst, KeyField, LabelField, "Attach"
+
     Dispose
 
     Set m_Rst = Rst
@@ -215,6 +224,8 @@ Public Sub Dispose()
     End If
     Set m_Rst = Nothing
     On Error GoTo 0
+
+    m_FailedCount = 0
 
 End Sub
 
@@ -244,10 +255,14 @@ Public Property Get Count() As Long
 
 End Property
 
-' 1-based position of the current row; 0 if there are no rows.
+' 1-based position of the current row; 0 if there are no rows, or if code using the
+' Recordset property has moved off the first or last row.
 Public Property Get Position() As Long
 
-    If HasRows Then Position = m_Rst.AbsolutePosition
+    If Not HasRows Then Exit Property
+
+    ' Off the rows, AbsolutePosition is a negative code (adPosBOF, adPosEOF).
+    If m_Rst.AbsolutePosition > 0 Then Position = m_Rst.AbsolutePosition
 
 End Property
 
@@ -287,7 +302,7 @@ End Function
 Public Function MoveNext() As Boolean
 
     If Not HasRows Then Exit Function
-    If IsLast Then Exit Function
+    If IsLast Or m_Rst.EOF Then Exit Function
 
     m_Rst.MoveNext
     MoveNext = True
@@ -297,7 +312,7 @@ End Function
 Public Function MovePrevious() As Boolean
 
     If Not HasRows Then Exit Function
-    If IsFirst Then Exit Function
+    If IsFirst Or m_Rst.BOF Then Exit Function
 
     m_Rst.MovePrevious
     MovePrevious = True
@@ -320,7 +335,7 @@ Public Sub PopulateForm(ByVal frm As Access.Form)
 
         If IsDataControl(ctl) Then
 
-            Set fld = FindField(ctl.Tag)
+            Set fld = FindField(m_Rst, ctl.Tag)
 
             If fld Is Nothing Then
                 Debug.Print "clsBatchRecordset: field not found: " & ctl.Tag & _
@@ -337,20 +352,26 @@ End Sub
 
 ' Copies the form's controls into the current row, only where the value differs, and
 ' updates the local row. Returns how many fields changed. Nothing goes to the server.
-' A value the field cannot hold (text in a number field) raises the ADO error.
+' A value the field cannot hold (text in a number field) raises the ADO error, and none
+' of the form's values are kept; edits made to the row earlier stay pending.
 Public Function UpdateFromForm(ByVal frm As Access.Form) As Long
 
     Dim ctl As Access.Control
     Dim fld As ADODB.Field
     Dim lngChanged As Long
+    Dim lngErr As Long
+    Dim strSrc As String
+    Dim strDesc As String
 
     RequireCurrentRow "UpdateFromForm"
+
+    On Error GoTo Fail
 
     For Each ctl In frm.Controls
 
         If IsDataControl(ctl) Then
 
-            Set fld = FindField(ctl.Tag)
+            Set fld = FindField(m_Rst, ctl.Tag)
 
             If Not fld Is Nothing Then
                 If ValuesDiffer(fld.Value, ctl.Value) Then
@@ -366,6 +387,20 @@ Public Function UpdateFromForm(ByVal frm As Access.Form) As Long
     If lngChanged > 0 Then m_Rst.Update
 
     UpdateFromForm = lngChanged
+
+    Exit Function
+
+Fail:
+    lngErr = Err.Number
+    strSrc = Err.Source
+    strDesc = Err.Description
+
+    ' Without this, the next move would save the fields already assigned.
+    On Error Resume Next
+    m_Rst.CancelUpdate
+    On Error GoTo 0
+
+    Err.Raise lngErr, strSrc, strDesc
 
 End Function
 
@@ -399,7 +434,7 @@ Public Function ApplyToFiltered(ByVal Criteria As String, ByVal FieldName As Str
 
     RequireOpen
 
-    If FindField(FieldName) Is Nothing Then
+    If FindField(m_Rst, FieldName) Is Nothing Then
         Err.Raise ERR_NO_FIELD, "clsBatchRecordset.ApplyToFiltered", _
                   "No field named " & FieldName
     End If
@@ -614,8 +649,27 @@ Private Sub RequireCurrentRow(ByVal Caller As String)
 
     RequireOpen
 
-    If Not HasRows Then
-        Err.Raise ERR_NO_ROW, "clsBatchRecordset." & Caller, "There are no rows."
+    If Position = 0 Then
+        Err.Raise ERR_NO_ROW, "clsBatchRecordset." & Caller, "There is no current row."
+    End If
+
+End Sub
+
+' KeyField must be a field of the recordset, and so must LabelField if one is given.
+' Checked up front: Commit only reads them when a row has failed.
+Private Sub RequireNamedFields(ByVal Rst As ADODB.Recordset, ByVal KeyField As String, _
+                               ByVal LabelField As String, ByVal Caller As String)
+
+    If FindField(Rst, KeyField) Is Nothing Then
+        Err.Raise ERR_NO_FIELD, "clsBatchRecordset." & Caller, _
+                  "No key field named '" & KeyField & "'"
+    End If
+
+    If Len(LabelField) = 0 Then Exit Sub
+
+    If FindField(Rst, LabelField) Is Nothing Then
+        Err.Raise ERR_NO_FIELD, "clsBatchRecordset." & Caller, _
+                  "No label field named '" & LabelField & "'"
     End If
 
 End Sub
@@ -640,13 +694,14 @@ Private Sub RestorePosition(ByVal Bookmark As Variant)
 
 End Sub
 
-Private Function FindField(ByVal FieldName As String) As ADODB.Field
+Private Function FindField(ByVal Rst As ADODB.Recordset, _
+                           ByVal FieldName As String) As ADODB.Field
 
     Dim fld As ADODB.Field
 
     If Len(FieldName) = 0 Then Exit Function
 
-    For Each fld In m_Rst.Fields
+    For Each fld In Rst.Fields
         If StrComp(fld.Name, FieldName, vbTextCompare) = 0 Then
             Set FindField = fld
             Exit Function
