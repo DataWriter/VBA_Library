@@ -39,6 +39,7 @@ Public Sub RunBatchRecordsetTests()
     TestCancel
     TestOffTheRows
     TestAttachFieldNames
+    TestFindByKey
 
     Debug.Print String$(72, "-")
     Debug.Print "Passed: " & m_Pass & "    Failed: " & m_Fail
@@ -210,6 +211,52 @@ Private Sub TestAttachFieldNames()
           Not AttachFails(lines, "Line_ID", "Line_Status")
 
 End Sub
+
+Private Sub TestFindByKey()
+
+    Dim lines As clsBatchRecordset
+
+    Set lines = NewLines()
+
+    Check "FindByKey finds key 4", lines.FindByKey(4) And lines.Position = 4
+    Check "FindByKey finds the current row", lines.FindByKey(4) And lines.Position = 4
+    Check "FindByKey searches back from row 4", lines.FindByKey(2) And lines.Position = 2
+    Check "a missing key returns False", Not lines.FindByKey(99)
+    Check "a missing key leaves the position", lines.Position = 2
+    Check "a number typed as text matches", lines.FindByKey("5") And lines.Position = 5
+    Check "text that is not a number finds nothing", Not lines.FindByKey("abc")
+    Check "Null finds nothing", Not lines.FindByKey(Null)
+    Check "Empty finds nothing", Not lines.FindByKey(Empty)
+    Check "another field can be searched", _
+          lines.FindByKey(30, "Amount") And lines.Position = 3
+
+    ' Duplicate values: the first row wins. Case is ignored.
+    lines.MoveLast
+    Check "text search ignores case, takes the first match", _
+          lines.FindByKey("OPEN", "Line_Status") And lines.Position = 1
+
+    ' An edit made before moving away is still there on return.
+    lines.FindByKey 4
+    lines.Recordset.Fields("Line_Status").Value = "Denied"
+    lines.Recordset.Update
+    lines.FindByKey 1
+    Check "a pending edit can be searched for", _
+          lines.FindByKey("Denied", "Line_Status") And lines.Position = 4
+    Check "finding does not add pending rows", lines.PendingCount = 1
+
+    Check "FindByKey rejects a bad field name", FindFails(lines, "Nope")
+
+End Sub
+
+Private Function FindFails(ByVal lines As clsBatchRecordset, _
+                           ByVal FieldName As String) As Boolean
+
+    On Error Resume Next
+    lines.FindByKey 1, FieldName
+    FindFails = (Err.Number <> 0)
+    On Error GoTo 0
+
+End Function
 
 Private Function AttachFails(ByVal lines As clsBatchRecordset, ByVal KeyField As String, _
                              ByVal LabelField As String) As Boolean

@@ -37,6 +37,16 @@ Option Explicit
 '           m_Lines.UpdateFromForm Me                ' form -> current row (local only)
 '           If m_Lines.MoveNext Then m_Lines.PopulateForm Me
 '
+'           ' Go to line 4: keep the edits, find it, show it
+'           m_Lines.UpdateFromForm Me
+'           If m_Lines.FindByKey(4, "Line_Number") Then
+'               m_Lines.PopulateForm Me
+'           Else
+'               MsgBox "There is no line 4."     ' still on the same line
+'           End If
+'           ' Without a field name, FindByKey searches KeyField:
+'           '     m_Lines.FindByKey(lngInvoiceLineID)
+'
 '           ' "Deny all" (no form needed)
 '           m_Lines.ApplyToAll "Line_Status", "Denied"
 '           m_Lines.ApplyToFiltered "Line_Status = 'Open'", "Line_Status", "Denied"
@@ -86,6 +96,7 @@ Option Explicit
 '           11/30/26 KeyField and LabelField are checked when the rows are loaded.
 '           UpdateFromForm discards a half-applied edit on error. Position is 0, not a
 '           negative code, off the rows. Dispose resets FailedCount.
+'           12/01/26 Added FindByKey.
 '---------------------------------------------------------------------------------------
 
 Private Const ERR_NOT_OPEN As Long = vbObjectError + 517
@@ -316,6 +327,46 @@ Public Function MovePrevious() As Boolean
 
     m_Rst.MovePrevious
     MovePrevious = True
+
+End Function
+
+' Makes the first row whose field holds KeyValue the current row. Searches KeyField
+' unless another FieldName is given (for example "Line_Number"). Returns True if a row
+' was found; if not, returns False and the current row does not move. Text is matched
+' without regard to case. Null or Empty finds nothing. An unknown FieldName raises an
+' error. Like the Move methods, this does not read the form: call UpdateFromForm first
+' and PopulateForm afterwards.
+Public Function FindByKey(ByVal KeyValue As Variant, _
+                          Optional ByVal FieldName As String = "") As Boolean
+
+    Dim bmHome As Variant
+    Dim fld As ADODB.Field
+
+    RequireOpen
+
+    If Len(FieldName) = 0 Then FieldName = m_KeyField
+
+    Set fld = FindField(m_Rst, FieldName)
+    If fld Is Nothing Then
+        Err.Raise ERR_NO_FIELD, "clsBatchRecordset.FindByKey", _
+                  "No field named " & FieldName
+    End If
+
+    If Not HasRows Then Exit Function
+    If IsNull(KeyValue) Or IsEmpty(KeyValue) Then Exit Function
+
+    bmHome = SavePosition()
+    m_Rst.MoveFirst
+
+    Do While Not m_Rst.EOF
+        If ValueMatches(fld.Value, KeyValue) Then
+            FindByKey = True
+            Exit Function
+        End If
+        m_Rst.MoveNext
+    Loop
+
+    RestorePosition bmHome
 
 End Function
 
@@ -757,6 +808,19 @@ Private Function ValuesDiffer(ByVal CurrentValue As Variant, _
             ValuesDiffer = (StrComp(CStr(CurrentValue), CStr(NewValue), vbBinaryCompare) <> 0)
 
     End Select
+
+End Function
+
+' True if a field holds the value being searched for. Like ValuesDiffer, except that
+' text ignores case, as a SQL Server lookup normally does.
+Private Function ValueMatches(ByVal CurrentValue As Variant, _
+                              ByVal SoughtValue As Variant) As Boolean
+
+    If VarType(CurrentValue) = vbString Then
+        ValueMatches = (StrComp(CurrentValue, CStr(SoughtValue), vbTextCompare) = 0)
+    Else
+        ValueMatches = Not ValuesDiffer(CurrentValue, SoughtValue)
+    End If
 
 End Function
 
